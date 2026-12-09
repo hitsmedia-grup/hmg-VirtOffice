@@ -635,6 +635,13 @@ let lastMeetingUpdate = 0;
 let liveConfig = { mode: 'demo', enable_sse: true };
 
 function applyLiveAgents(newAgents) {
+  const beforeIds = AGENTS.map(a => a.id).join(',');
+  // a live source is authoritative — drop demo agents that are not in the payload
+  if (newAgents.some(a => a.live)) {
+    for (let i = AGENTS.length - 1; i >= 0; i--) {
+      if (!newAgents.some(n => n.id === AGENTS[i].id)) AGENTS.splice(i, 1);
+    }
+  }
   // Update existing / add new agents
   newAgents.forEach(na => {
     const existing = AGENTS.find(a => a.id === na.id);
@@ -652,8 +659,8 @@ function applyLiveAgents(newAgents) {
     }
     if (na.stats) agentStats[na.id] = na.stats;
   });
-  createAgents();
-  setupUI();
+  // rebuild meshes only when the agent list itself changed, so poll doesn't reset walk state
+  if (beforeIds !== AGENTS.map(a => a.id).join(',')) { createAgents(); setupUI(); }
   updateStatusBar();
   if (selectedAgent) selectAgent(selectedAgent.id);
   showToast('Live agents synced');
@@ -1413,7 +1420,7 @@ function createAgents() {
 
   AGENTS.forEach((agent, i) => {
     const group = new THREE.Group();
-    const startPos = getHomePosition(agent.home);
+    const startPos = getHomePosition(agent.home, i, AGENTS.length);
     group.position.set(startPos.x, 0, startPos.z);
     
     const color = new THREE.Color(agent.color);
@@ -1580,15 +1587,21 @@ function createAgents() {
   });
 }
 
-function getHomePosition(home) {
-  switch(home) {
-    case 'meeting': return { x: 0, z: -ROOM_DEPTH/2 + 6.5 };
-    case 'left': return { x: -10.5, z: -2.5 };
-    case 'center': return { x: -4, z: 0 };
-    case 'right': return { x: 5, z: -1 };
-    case 'right2': return { x: 10.5, z: 2 };
-    default: return { x: 0, z: 0 };
-  }
+function getHomePosition(home, i = 0, n = 1) {
+  if (home === 'meeting') return { x: 0, z: -ROOM_DEPTH/2 + 6.5 };
+  const named = { left: 0, center: 1, right: 2, right2: 3 };
+  const slot = typeof home === 'number' ? home
+    : /^slot\d+$/.test(String(home)) ? +String(home).slice(4)
+    : (home in named) ? named[home] : i;
+  return seatFor(slot, n);
+}
+
+// ponytail: desks in rows of 6; add per-room seating when one office holds >12 agents
+function seatFor(k, n) {
+  const perRow = Math.min(Math.max(n, 1), 6);
+  const row = Math.floor(k / perRow), col = k % perRow;
+  const span = perRow > 1 ? 21 / (perRow - 1) : 0;
+  return { x: perRow > 1 ? -10.5 + col * span : 0, z: -4 + row * 5 };
 }
 
 function createLabel(text, color) {
@@ -1639,12 +1652,9 @@ function setupUI() {
 
 function updateStatusBar() {
   const footer = document.getElementById('statusFooter');
-  const counts = {
-    working: AGENTS.filter(a => agentStates[a.id].status === 'working').length,
-    idle: AGENTS.filter(a => agentStates[a.id].status === 'idle').length,
-    meeting: AGENTS.filter(a => agentStates[a.id].status === 'meeting').length,
-    walking: AGENTS.filter(a => agentStates[a.id].status === 'walking').length
-  };
+  const keys = ['working', 'idle', 'meeting', 'walking', 'away', 'out', 'sick'];
+  const counts = {};
+  keys.forEach(k => counts[k] = AGENTS.filter(a => (agentStates[a.id] || {}).status === k).length);
   
   const items = [
     { key: 'working', label: 'working', color: '#5ee2b5' },
@@ -1741,10 +1751,31 @@ function updateBehavior() {
   const now = Date.now();
   let meetingCount = 0;
   
-  AGENTS.forEach(agent => {
+  AGENTS.forEach((agent, ai) => {
     const state = agentStates[agent.id];
     const rand = Math.random();
-    
+
+    // live status from the hub wins — no random simulation for wired rooms
+    if (agent.live) {
+      const home = getHomePosition(agent.home, ai, AGENTS.length);
+      state.status = agent.status || 'idle';
+      state.task = agent.task || state.task;
+      if (state.status === 'meeting') {
+        const angle = Math.random() * Math.PI * 2;
+        state.targetX = Math.cos(angle) * 2;
+        state.targetZ = -ROOM_DEPTH/2 + 6.5 + Math.sin(angle) * 2;
+        meetingCount++;
+      } else if (state.status === 'walking') {
+        state.targetX = (Math.random() - 0.5) * (ROOM_WIDTH - 8);
+        state.targetZ = (Math.random() - 0.5) * (ROOM_DEPTH - 8);
+      } else {
+        const jitter = state.status === 'working' ? 1.2 : 0;
+        state.targetX = home.x + (Math.random() - 0.5) * jitter;
+        state.targetZ = home.z + (Math.random() - 0.5) * jitter;
+      }
+      return;
+    }
+
     if (rand < 0.35) {
       state.status = 'meeting';
       const angle = Math.random() * Math.PI * 2;
@@ -1754,7 +1785,7 @@ function updateBehavior() {
       meetingCount++;
     } else if (rand < 0.65) {
       state.status = 'working';
-      const home = getHomePosition(agent.home);
+      const home = getHomePosition(agent.home, ai, AGENTS.length);
       state.targetX = home.x + (Math.random() - 0.5) * 1.2;
       state.targetZ = home.z + (Math.random() - 0.5) * 1.2;
       state.task = agent.tasks.length
@@ -1768,14 +1799,16 @@ function updateBehavior() {
     } else {
       state.status = 'idle';
       state.task = 'Taking a break';
-      const home = getHomePosition(agent.home);
+      const home = getHomePosition(agent.home, ai, AGENTS.length);
       state.targetX = home.x;
       state.targetZ = home.z;
     }
   });
   
   // Update meeting notification
-  document.getElementById('meetingSub').textContent = `${Math.max(meetingCount, 2)}/5 attending — Daily standup`;
+  document.getElementById('meetingSub').textContent = meetingCount
+    ? `${meetingCount}/${AGENTS.length} attending — Daily standup`
+    : 'Gathering in meeting room...';
   
   updateStatusBar();
 }
