@@ -181,6 +181,7 @@ def _normalize_agent(agent):
         "mood": agent.get("mood", 0.8),
         "typing": agent.get("typing", False),
         "position": agent.get("position", None),
+        "live": agent.get("live", False),
     }
     return defaults
 
